@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stcortex.local/schemas/context-pack.schema.json",
+  "title": "STcortex Context Pack",
+  "type": "object",
+  "required": ["ok", "namespace", "consumer_name", "memories"],
+  "properties": {
+    "ok": {"type": "boolean"},
+    "namespace": {"type": "string"},
+    "consumer_name": {"type": "string"},
+    "anchors": {"type": "array", "items": {"type": "string"}},
+    "query": {"type": "string"},
+    "meaningful_access": {"type": "boolean"},
+    "memories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {"type": ["integer", "number"]},
+          "namespace": {"type": "string"},
+          "modality": {"enum": ["episodic", "semantic", "procedural", "meta"]},
+          "content": {"type": "string"},
+          "access_count": {"type": ["integer", "number"]},
+          "crystallized": {"type": "boolean"},
+          "_score": {"type": ["number", "integer"]}
+        }
+      }
+    },
+    "pathways": {"type": "array"},
+    "consumer_health": {"type": "array"},
+    "fallback_used": {"type": "boolean"}
+  },
+  "additionalProperties": true
+}

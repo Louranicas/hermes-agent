@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stcortex.local/schemas/observation-write.schema.json",
+  "title": "STcortex Observation Write Result",
+  "type": "object",
+  "required": ["ok"],
+  "properties": {
+    "ok": {"type": "boolean"},
+    "registration": {"type": "object"},
+    "write": {"type": "object"},
+    "anchors": {"type": "array", "items": {"type": "string"}},
+    "pathway_results": {"type": "array"}
+  },
+  "additionalProperties": true
+}

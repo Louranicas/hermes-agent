@@ -396,6 +396,55 @@ DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
     "fallback_providers": [],
+    # STcortex (SpacetimeDB) metabolic memory substrate.
+    # Upstream-safe default is disabled; local Habitat profiles can enable it
+    # in ~/.hermes/config.yaml without affecting other installs.
+    "stcortex": {
+        "enabled": False,
+        "namespace": "hermes-agent",
+        "consumer_name": "hermes-agent-native-mcp",
+        "host": "http://127.0.0.1:3000",
+        "database": "stcortex",
+        "timeout_ms": 2000,
+        "bootstrap": {
+            "enabled": True,
+            "budget_chars": 6000,
+            "max_memories": 16,
+            "meaningful_access": True,
+            "include_health_summary": True,
+        },
+        "recall": {
+            "automatic": True,
+            "trigger_mode": "conservative",
+            "preview_meaningful_access": False,
+            "injected_meaningful_access": True,
+            "limit": 8,
+        },
+        "observation": {
+            "enabled": True,
+            "min_tool_calls": 5,
+            "require_durable": True,
+            "max_content_chars": 4096,
+            "modalities": ["semantic", "procedural", "meta"],
+        },
+        "live_cache": {
+            "enabled": True,
+            "path": str(Path.home() / "claude-code-workspace/stcortex/data/live/hermes-agent-cache.json"),
+            "max_age_seconds": 120,
+        },
+        "fallback": {
+            "snapshot_enabled": True,
+            "snapshot_path": str(Path.home() / "claude-code-workspace/stcortex/data/snapshots/latest.json"),
+        },
+        "privacy": {
+            "redact_secrets": True,
+            "block_patterns": ["api_key", "token", "password", "secret", "authorization"],
+        },
+        "namespaces": {
+            "default": "hermes-agent",
+            "workspace_map": {},
+        },
+    },
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
     "agent": {

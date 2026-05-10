@@ -1868,6 +1868,20 @@ class AIAgent:
             _agent_cfg = _load_agent_config()
         except Exception:
             _agent_cfg = {}
+
+        self._stcortex_client = None
+        self._stcortex_bootstrap_block = None
+        self._stcortex_tool_count = 0
+        self._stcortex_observation_min_tool_calls = 5
+        try:
+            from agent.stcortex_client import STcortexClient, STcortexConfig
+            _st_cfg = STcortexConfig.from_config(_agent_cfg)
+            self._stcortex_observation_min_tool_calls = _st_cfg.observation_min_tool_calls
+            if _st_cfg.enabled:
+                self._stcortex_client = STcortexClient(_st_cfg)
+        except Exception as _st_err:
+            logger.debug("STcortex client init skipped: %s", _st_err)
+            self._stcortex_client = None
         try:
             self._tool_guardrails = ToolCallGuardrailController(
                 ToolCallGuardrailConfig.from_mapping(
@@ -5729,6 +5743,33 @@ class AIAgent:
                     prompt_parts.append(_ext_mem_block)
             except Exception:
                 pass
+
+        # STcortex bootstrap context is built once per session and then cached
+        # with the system prompt to preserve provider prefix caching.
+        if self._stcortex_client is not None:
+            try:
+                if self._stcortex_bootstrap_block is None:
+                    from agent.stcortex_prompt import format_stcortex_prompt_block
+                    from agent.stcortex_triggers import derive_bootstrap_anchors
+                    _anchors = derive_bootstrap_anchors(
+                        model=self.model or "",
+                        provider=self.provider or "",
+                        platform=self.platform or "",
+                        tool_names=set(self.valid_tool_names or []),
+                    )
+                    _pack = self._stcortex_client.context_pack(
+                        anchors=_anchors,
+                        query="session bootstrap",
+                        meaningful_access=True,
+                    )
+                    self._stcortex_bootstrap_block = format_stcortex_prompt_block(
+                        _pack,
+                        budget_chars=getattr(self._stcortex_client.cfg, "budget_chars", 6000),
+                    )
+                if self._stcortex_bootstrap_block:
+                    prompt_parts.append(self._stcortex_bootstrap_block)
+            except Exception as _st_err:
+                logger.debug("STcortex bootstrap prompt skipped: %s", _st_err)
 
         has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage'])
         if has_skills_tools:
@@ -10656,6 +10697,18 @@ class AIAgent:
                 function_name, function_args, function_result, tool_duration, is_error, blocked = r
 
                 if not blocked:
+                    self._stcortex_tool_count += 1
+                    if self._stcortex_client is not None:
+                        try:
+                            self._stcortex_client.record_tool_invocation(
+                                session_id=self.session_id or effective_task_id or "hermes-session",
+                                tool_name=function_name,
+                                args=function_args,
+                                success=not is_error,
+                                duration_ms=int(tool_duration * 1000),
+                            )
+                        except Exception as _st_err:
+                            logger.debug("STcortex concurrent tool telemetry skipped: %s", _st_err)
                     function_result = self._append_guardrail_observation(
                         function_name,
                         function_args,
@@ -11081,6 +11134,18 @@ class AIAgent:
             # in the UI always have a corresponding detailed entry on disk.
             _is_error_result, _ = _detect_tool_failure(function_name, function_result)
             if not _execution_blocked:
+                self._stcortex_tool_count += 1
+                if self._stcortex_client is not None:
+                    try:
+                        self._stcortex_client.record_tool_invocation(
+                            session_id=self.session_id or effective_task_id or "hermes-session",
+                            tool_name=function_name,
+                            args=function_args,
+                            success=not _is_error_result,
+                            duration_ms=int(tool_duration * 1000),
+                        )
+                    except Exception as _st_err:
+                        logger.debug("STcortex tool telemetry skipped: %s", _st_err)
                 function_result = self._append_guardrail_observation(
                     function_name,
                     function_args,
@@ -11514,6 +11579,7 @@ class AIAgent:
         # rejection and kept False for the rest of the session so we never re-send
         # images to a text-only endpoint.  Scoped per `_run()` call, not per instance.
         self._vision_supported = True
+        self._stcortex_tool_count = 0
 
         # Pre-turn connection health check: detect and clean up dead TCP
         # connections left over from provider outages or dropped streams.
@@ -11781,6 +11847,29 @@ class AIAgent:
                 _plugin_user_context = "\n\n".join(_ctx_parts)
         except Exception as exc:
             logger.warning("pre_llm_call hook failed: %s", exc)
+
+        # STcortex task-specific preflight recall: ephemeral user-message
+        # injection, never persisted, preserving the stable system prompt.
+        if self._stcortex_client is not None:
+            try:
+                from agent.stcortex_prompt import format_preflight_recall_block
+                from agent.stcortex_triggers import should_preflight_recall
+                _do_recall, _anchors = should_preflight_recall(
+                    original_user_message if isinstance(original_user_message, str) else "",
+                    cwd=os.getenv("TERMINAL_CWD") or os.getcwd(),
+                    tool_names=set(self.valid_tool_names or []),
+                )
+                if _do_recall:
+                    _pack = self._stcortex_client.recall(
+                        anchors=_anchors,
+                        query=(original_user_message if isinstance(original_user_message, str) else "")[:512],
+                        meaningful_access=True,
+                    )
+                    _st_ctx = format_preflight_recall_block(_pack, budget_chars=3000)
+                    if _st_ctx:
+                        _plugin_user_context = (_plugin_user_context + "\n\n" + _st_ctx).strip() if _plugin_user_context else _st_ctx
+            except Exception as _st_err:
+                logger.debug("STcortex preflight recall skipped: %s", _st_err)
 
         # Main conversation loop
         api_call_count = 0
@@ -15139,6 +15228,28 @@ class AIAgent:
             final_response=final_response,
             interrupted=interrupted,
         )
+
+        # STcortex durable observation capture. Conservative, policy-gated,
+        # fail-open; rejected candidates are not written.
+        if self._stcortex_client is not None and final_response and not interrupted:
+            try:
+                from agent.stcortex_observer import classify_observation
+                _candidate = classify_observation(
+                    user_message=original_user_message if isinstance(original_user_message, str) else "",
+                    final_response=final_response if isinstance(final_response, str) else str(final_response),
+                    tool_count=getattr(self, "_stcortex_tool_count", 0),
+                    min_tool_calls=getattr(self, "_stcortex_observation_min_tool_calls", 5),
+                    max_content_chars=getattr(self._stcortex_client.cfg, "max_content_chars", 4096),
+                )
+                if _candidate.approved:
+                    self._stcortex_client.write_observation(
+                        modality=_candidate.modality,
+                        content=_candidate.content,
+                        anchors=_candidate.anchors,
+                        session_id=self.session_id or "hermes-session",
+                    )
+            except Exception as _st_err:
+                logger.debug("STcortex observation capture skipped: %s", _st_err)
 
         # Background memory/skill review — runs AFTER the response is delivered
         # so it never competes with the user's task for model attention.
