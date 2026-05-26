@@ -71,12 +71,14 @@ new locking.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -1130,6 +1132,173 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
         return
     backup = _backup_corrupt_db(resolved)
     raise KanbanDbCorruptError(resolved, backup, reason)
+
+
+def repair_tls_header_overwrite(
+    db_path: Optional[Path] = None,
+    *,
+    board: Optional[str] = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Repair the narrow TLS-overwrite-at-byte-5 Kanban DB failure mode.
+
+    The Habitat corruption shape left page 1's SQLite database header as
+    ``b"SQLit" + TLS-record-bytes`` while the B-tree page that begins at byte
+    100 remained intact. This helper reconstructs only the 100-byte SQLite
+    database header on a candidate copy, validates it with ``PRAGMA
+    quick_check``, then rebuilds a clean database via ``VACUUM INTO``.
+
+    ``apply=True`` atomically swaps the clean DB into place after preserving the
+    original as ``*.corrupt_tls_header.<stamp>.bak``. Unrelated corruption is
+    refused; valid DBs are reported as healthy.
+    """
+    path = db_path if db_path is not None else kanban_db_path(board=board)
+    resolved = path.expanduser().resolve()
+    if not resolved.exists():
+        return {"path": str(resolved), "status": "missing", "repairable": False}
+
+    original = resolved.read_bytes()
+    size = len(original)
+    head = original[:64]
+    if size == 0:
+        return {"path": str(resolved), "status": "empty", "repairable": False}
+    if head.startswith(_SQLITE_HEADER):
+        try:
+            with sqlite3.connect(str(resolved), timeout=5) as probe:
+                row = probe.execute("PRAGMA quick_check").fetchone()
+            ok = bool(row and (row[0] or "").lower() == "ok")
+        except sqlite3.Error as exc:
+            return {
+                "path": str(resolved),
+                "status": "sqlite_header_present_but_unhealthy",
+                "repairable": False,
+                "error": str(exc),
+            }
+        return {"path": str(resolved), "status": "healthy", "repairable": False, "quick_check": ok}
+
+    if not (head.startswith(b"SQLit") and _looks_like_tls_record_at(head, 5)):
+        return {
+            "path": str(resolved),
+            "status": "unsupported_header_corruption",
+            "repairable": False,
+            "first_32": head[:32].hex(" "),
+        }
+    if len(original) < 101 or original[100] not in {0x02, 0x05, 0x0A, 0x0D}:
+        return {
+            "path": str(resolved),
+            "status": "unsupported_page1_shape",
+            "repairable": False,
+            "page1_btree_type": original[100] if len(original) > 100 else None,
+        }
+
+    parent = resolved.parent
+    stem = resolved.name
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nonce = secrets.token_hex(4)
+    page_sizes = [4096, 1024, 2048, 8192, 16384, 32768, 65536]
+    attempts: list[dict[str, Any]] = []
+    best_clean: Optional[Path] = None
+    best_page_size: Optional[int] = None
+
+    def _cleanup(paths: Iterable[Path]) -> None:
+        for p in paths:
+            try:
+                p.unlink()
+            except (FileNotFoundError, OSError):
+                pass
+
+    scratch_paths: list[Path] = []
+    try:
+        for page_size in page_sizes:
+            if size % page_size != 0:
+                attempts.append({"page_size": page_size, "ok": False, "reason": "size_not_multiple"})
+                continue
+            template = parent / f".{stem}.repair.{stamp}.{nonce}.{page_size}.template.db"
+            candidate = parent / f".{stem}.repair.{stamp}.{nonce}.{page_size}.candidate.db"
+            clean = parent / f".{stem}.repair.{stamp}.{nonce}.{page_size}.clean.db"
+            scratch_paths.extend([template, candidate, clean])
+            _cleanup([template, candidate, clean])
+            try:
+                con = sqlite3.connect(str(template))
+                try:
+                    con.execute(f"PRAGMA page_size={page_size}")
+                    con.execute("VACUUM")
+                    con.execute("CREATE TABLE __header_template__(id INTEGER PRIMARY KEY)")
+                    con.commit()
+                finally:
+                    con.close()
+
+                header = bytearray(template.read_bytes()[:100])
+                struct.pack_into(">I", header, 28, size // page_size)
+                candidate.write_bytes(bytes(header) + original[100:])
+                with sqlite3.connect(str(candidate), timeout=5) as cand:
+                    row = cand.execute("PRAGMA quick_check").fetchone()
+                    if not row or (row[0] or "").lower() != "ok":
+                        attempts.append({"page_size": page_size, "ok": False, "reason": row[0] if row else "no quick_check row"})
+                        continue
+                    cand.execute("VACUUM INTO ?", (str(clean),))
+                with sqlite3.connect(str(clean), timeout=5) as rebuilt:
+                    row = rebuilt.execute("PRAGMA integrity_check").fetchone()
+                    if not row or (row[0] or "").lower() != "ok":
+                        attempts.append({"page_size": page_size, "ok": False, "reason": row[0] if row else "no integrity row"})
+                        continue
+                    counts = {
+                        name: rebuilt.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                        for name in ("tasks", "task_comments", "task_events", "task_links", "task_runs")
+                    }
+                attempts.append({"page_size": page_size, "ok": True, "counts": counts})
+                best_clean = clean
+                best_page_size = page_size
+                break
+            except (sqlite3.Error, OSError) as exc:
+                attempts.append({"page_size": page_size, "ok": False, "reason": str(exc)})
+
+        if best_clean is None or best_page_size is None:
+            return {
+                "path": str(resolved),
+                "status": "unrepairable",
+                "repairable": False,
+                "attempts": attempts,
+            }
+
+        clean_bytes = best_clean.read_bytes()
+        result: dict[str, Any] = {
+            "path": str(resolved),
+            "status": "repairable" if not apply else "repaired",
+            "repairable": True,
+            "applied": bool(apply),
+            "page_size": best_page_size,
+            "original_size": size,
+            "repaired_size": len(clean_bytes),
+            "original_sha256": hashlib.sha256(original).hexdigest(),
+            "repaired_sha256": hashlib.sha256(clean_bytes).hexdigest(),
+            "attempts": attempts,
+        }
+        if not apply:
+            return result
+
+        backup = parent / f"{stem}.corrupt_tls_header.{stamp}.bak"
+        counter = 0
+        while backup.exists():
+            counter += 1
+            backup = parent / f"{stem}.corrupt_tls_header.{stamp}.{counter}.bak"
+        shutil.copy2(resolved, backup)
+        staged = parent / f".{stem}.repair.{stamp}.{nonce}.installing"
+        staged.write_bytes(clean_bytes)
+        try:
+            staged.chmod(resolved.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(staged, resolved)
+        for suffix in ("-wal", "-shm"):
+            sidecar = parent / (stem + suffix)
+            if sidecar.exists():
+                sidecar.replace(parent / f"{sidecar.name}.corrupt_tls_header.{stamp}.bak")
+        result["backup_path"] = str(backup)
+        return result
+    finally:
+        keep = {best_clean} if (best_clean is not None and not apply) else set()
+        _cleanup([p for p in scratch_paths if p not in keep])
 
 
 def connect(

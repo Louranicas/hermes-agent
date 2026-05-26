@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 
 
@@ -67,6 +68,66 @@ def test_connect_rejects_tls_record_in_sqlite_header(tmp_path, monkeypatch):
     assert "file is not a database" in msg
     assert "TLS record header detected at byte offset 5" in msg
     assert "53 51 4c 69 74 17 03 03 00 13" in msg
+
+
+def test_repair_tls_header_overwrite_rebuilds_valid_db(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    db_path = home / "kanban.db"
+    with kb.connect(db_path) as conn:
+        task_id = kb.create_task(conn, title="survive page zero", assignee="weaver")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+
+    original = bytearray(db_path.read_bytes())
+    assert original.startswith(kb._SQLITE_HEADER)
+    original[:100] = b"SQLit" + bytes.fromhex("17 03 03 00 13") + b"\x00" * 90
+    db_path.write_bytes(original)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        kb.connect(db_path)
+
+    dry = kb.repair_tls_header_overwrite(db_path, apply=False)
+    assert dry["status"] == "repairable"
+    assert dry["page_size"] == 4096
+    assert dry["applied"] is False
+    assert db_path.read_bytes().startswith(b"SQLit" + bytes.fromhex("17 03 03"))
+
+    applied = kb.repair_tls_header_overwrite(db_path, apply=True)
+    assert applied["status"] == "repaired"
+    assert Path(applied["backup_path"]).exists()
+    assert db_path.read_bytes().startswith(kb._SQLITE_HEADER)
+
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    with kb.connect(db_path) as conn:
+        task = kb.get_task(conn, task_id)
+        assert task is not None
+        assert task.title == "survive page zero"
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+
+def test_repair_command_skips_init_on_corrupt_header(kanban_home):
+    db_path = kanban_home / "kanban.db"
+    with kb.connect() as conn:
+        kb.create_task(conn, title="cli repair path")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+
+    data = bytearray(db_path.read_bytes())
+    data[:100] = b"SQLit" + bytes.fromhex("17 03 03 00 13") + b"\x00" * 90
+    db_path.write_bytes(data)
+
+    out = kc.run_slash("repair")
+    assert "repairable" in out
+    assert "Dry-run only" in out
+    assert db_path.read_bytes().startswith(b"SQLit" + bytes.fromhex("17 03 03"))
+
+    out = kc.run_slash("repair --apply")
+    assert "Kanban DB repaired" in out
+    assert db_path.read_bytes().startswith(kb._SQLITE_HEADER)
 
 
 def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):

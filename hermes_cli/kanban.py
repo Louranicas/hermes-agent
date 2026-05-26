@@ -222,8 +222,21 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     )
     sub = kanban_parser.add_subparsers(dest="kanban_action")
 
-    # --- init ---
+    # --- init / repair ---
     sub.add_parser("init", help="Create kanban.db if missing (idempotent)")
+
+    p_repair = sub.add_parser(
+        "repair",
+        help="Diagnose or repair the TLS-header-overwrite Kanban DB corruption pattern",
+        description=(
+            "Offline repair for the narrow crash pattern where the first SQLite "
+            "header bytes are overwritten by a TLS record but page 1's B-tree is "
+            "still intact. Default mode is dry-run; pass --apply to atomically "
+            "install a validated VACUUM-rebuilt DB after preserving a backup."
+        ),
+    )
+    p_repair.add_argument("--apply", action="store_true", help="Apply the repair instead of only reporting repairability")
+    p_repair.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # --- boards (new in v2: multi-project support) ---
     p_boards = sub.add_parser(
@@ -897,22 +910,23 @@ def kanban_command(args: argparse.Namespace) -> int:
         os.environ["HERMES_KANBAN_BOARD"] = normed
         restore_board_env = True
 
-    # Auto-initialize the DB before dispatching any subcommand. init_db
+    # Auto-initialize the DB before dispatching most subcommands. init_db
     # is idempotent, so running it every invocation is cheap (one
     # SELECT against sqlite_master when tables already exist) and
     # prevents "no such table: tasks" on first use from a fresh
-    # HERMES_HOME. Previously only `init` and `daemon` triggered
-    # schema creation; `create` / `list` / every other command would
-    # error out on a fresh install.
-    try:
-        kb.init_db()
-    except Exception as exc:
-        print(f"kanban: could not initialize database: {exc}", file=sys.stderr)
-        _restore_board_env()
-        return 1
+    # HERMES_HOME. The repair command is the exception: it must be able
+    # to run while init_db/connect fail on a corrupt SQLite header.
+    if action != "repair":
+        try:
+            kb.init_db()
+        except Exception as exc:
+            print(f"kanban: could not initialize database: {exc}", file=sys.stderr)
+            _restore_board_env()
+            return 1
 
     handlers = {
         "init":     _cmd_init,
+        "repair":  _cmd_repair,
         "create":   _cmd_create,
         "swarm":    _cmd_swarm,
         "list":     _cmd_list,
@@ -1212,6 +1226,41 @@ def _parse_duration(val) -> Optional[int]:
             raise ValueError(f"malformed duration {val!r}") from exc
         return int(n * units[s[-1]])
     raise ValueError(f"malformed duration {val!r} (expected 30s, 5m, 2h, 1d, or a number)")
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    result = kb.repair_tls_header_overwrite(board=getattr(args, "board", None), apply=bool(getattr(args, "apply", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("status") in {"healthy", "repairable", "repaired"} else 1
+
+    status = result.get("status")
+    path = result.get("path")
+    if status == "healthy":
+        print(f"Kanban DB is already healthy: {path}")
+        return 0
+    if status == "repairable":
+        print(f"Kanban DB is repairable: {path}")
+        print(f"  page_size: {result.get('page_size')}")
+        print(f"  original_size: {result.get('original_size')}")
+        print(f"  repaired_size: {result.get('repaired_size')}")
+        print(f"  original_sha256: {result.get('original_sha256')}")
+        print(f"  repaired_sha256: {result.get('repaired_sha256')}")
+        print("Dry-run only. Re-run with `hermes kanban repair --apply` to install the validated repair.")
+        return 0
+    if status == "repaired":
+        print(f"Kanban DB repaired: {path}")
+        print(f"  backup: {result.get('backup_path')}")
+        print(f"  page_size: {result.get('page_size')}")
+        print(f"  repaired_sha256: {result.get('repaired_sha256')}")
+        return 0
+
+    print(f"Kanban DB repair refused: {status} for {path}", file=sys.stderr)
+    if "first_32" in result:
+        print(f"  first_32: {result['first_32']}", file=sys.stderr)
+    if "attempts" in result:
+        print(json.dumps(result["attempts"], indent=2, ensure_ascii=False), file=sys.stderr)
+    return 1
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
